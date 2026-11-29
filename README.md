@@ -55,7 +55,8 @@ If Nano is missing, still downloading, or the machine is offline, the app degrad
                         ┌──────────────────────────────┐                                   │
                         │ OP 3 redactPiiLocally        │  regex → ONLY_ON_DEVICE → regex   │
                         │ emails / phones / addresses  │  → [REDACTED_EMAIL] [REDACTED_ID] │
-                        │ account IDs                  │  rewrite discarded if < 60% long  │
+                        │ account IDs                  │  model only lists leftover items  │
+                        │                              │  list ignored if text loses > 40% │
                         └──────────────┬───────────────┘                                   │
                                        │ sanitized transcript only                         │
                                        ▼                                                   │
@@ -80,7 +81,7 @@ If the tab meter moves but no words appear, check that you selected **Share tab 
 
 1. **Live goal scoring** — every final transcript segment triggers a Nano pass that returns `{id, status, evidenceSnippet}` for goals that were just evidenced. Statuses only move forward.
 2. **Follow-up nudges** — hedged language ("budgets are weird right now", "we kind of use spreadsheets") produces one specific question. The engine stays quiet on concrete answers and every other turn, because a co-pilot that interrupts constantly is worse than none.
-3. **Privacy gate** — a **deterministic regex pass masks known PII first**. Gemini Nano then sees that already-masked text and is asked to return a full rewritten transcript with any remaining entities replaced. The app keeps that rewrite only when it is at least 60% as long as the input (so a truncated or summarised reply is dropped). A second regex pass always runs on whatever text remains. The privacy gate uses `ONLY_ON_DEVICE` even if the rest of the session is in cloud mode.
+3. **Privacy gate** — a **deterministic regex pass masks known PII first**. Gemini Nano then sees that already-masked text and is asked only to list personal details that are still readable, including spoken ones such as a phone number read out digit by digit. The app masks the exact items on that list that look like identifiers. It ignores the whole list if masking it would hide more than 40% of the transcript. A second regex pass always runs on whatever text remains. The privacy gate uses `ONLY_ON_DEVICE` even if the rest of the session is in cloud mode.
 4. **Cloud synthesis** — the sanitized transcript goes to `gemini-3.8-flash` with `InferenceMode.ONLY_IN_CLOUD`. Result: five bullet summary, structured CRM fields, personalized follow-up email.
 
 Each live analysis pass makes **two** model requests in parallel (goals and a follow-up nudge). Live prompts are regex-masked first in `App.tsx` so raw PII is not sent even when live traffic uses the cloud.
@@ -194,7 +195,19 @@ await LanguageModel.availability();   // "available" | "downloading" | "download
 
 If it returns `downloadable`, Chrome downloads the model on first use — the app shows `Nano downloading — Cloud fallback` and routes to cloud in the meantime.
 
-Some laptops take **25 to 40 seconds per local call**. That is a real measurement on a slow machine, not a Chrome docs figure. The UI waits for the model; there is no separate timeout in this repo today.
+Some laptops take **25 to 40 seconds per local call**. That is a real measurement on a slow machine, not a Chrome docs figure.
+
+Every step has a time limit. An on-device live step (goal check or nudge) waits up to 3 minutes, the on-device privacy rewrite waits up to 1 minute, and the post-call brief waits up to 60 seconds. When a step runs out of time, or when a new live step arrives while two live on-device calls are already running, the backup engine answers that step. The routing log and the nudge cards say so (the log shows `DEMO_ENGINE`, or `CLOUD_FALLBACK` for the brief, and nudge cards read **Backup engine**), and the regex masking still runs.
+
+#### Time limits
+
+| Step | On-device | Cloud |
+|---|---|---|
+| Live (goal check or nudge) | 3 minutes | 30 seconds |
+| Privacy rewrite | 1 minute | 20 seconds |
+| Post-call brief | 60 seconds | 60 seconds |
+
+The privacy rewrite always runs on the device and the brief always runs in the cloud, so the other value in each of those two rows is set in code but not used today. You can change the on-device limits for live steps and the privacy rewrite with `VITE_AI_LOCAL_LIVE_TIMEOUT_MS` and `VITE_AI_LOCAL_GATE_TIMEOUT_MS` (in milliseconds, see `.env.example`). Restart the dev server or rebuild after changing them.
 
 ---
 
@@ -210,6 +223,8 @@ Some laptops take **25 to 40 seconds per local call**. That is a real measuremen
 5. Toggle Chrome DevTools → Network → **Offline**: the pill turns orange (`Local Nano active offline` when Nano is ready, otherwise `Offline Mode`).
 6. Click **✨ End call & synthesize**. You see the two-step progress: local PII redaction → cloud synthesis. The brief opens with the goal outcomes, CRM JSON, email draft, sanitized transcript diff toggle, and the telemetry receipt.
 7. Close the tab, go offline, or kill the network — the session is written to IndexedDB/localStorage and the receipt says `Queued offline in IndexedDB` / `Stored locally in this browser`.
+
+On a slow laptop a local step can take much longer, and while local calls are still busy past their time limit, some live steps may show **Backup engine**, which is expected.
 
 Latency tables in [`docs/offline-model-metrics.md`](./docs/offline-model-metrics.md) are **expected ranges for a mid-range reference machine**, not production telemetry. Real local calls on a slow laptop were measured at **25 to 40 seconds**.
 
@@ -265,7 +280,7 @@ Every call is wrapped in `performance.now()` timing and mapped to telemetry, whi
 ## Privacy model, precisely
 
 - **PulseBrief never records, stores or uploads audio.** Speech to text is done by the browser's own Web Speech API. For **Tab + Mic**, separate temporary audio tracks are passed directly to speech recognition; they are not played back or saved by PulseBrief. Chrome may use Google's speech service for recognition. Only the resulting text is used by the app, and it is masked before live or post-call cloud analysis.
-- **PII masking is deterministic-first.** Regex masks emails, phones (9–15 digits), street addresses, SSNs and account IDs (`ACCT-88213`, `PO-12345`, …). The redaction model receives already regex-masked text, runs on-device, and its output is scanned again. A model rewrite shorter than 60% of its input is discarded.
+- **PII masking is deterministic-first.** Regex masks emails, phones (9–15 digits), street addresses, SSNs and account IDs (`ACCT-88213`, `PO-12345`, …). The redaction model receives already regex-masked text, runs on-device, and only lists personal details that are still readable, including spoken ones. The app masks those items itself, ignores the list if it would hide more than 40% of the transcript, and then runs the regex pass again.
 - **The cloud never sees the raw transcript.** Live prompts use deterministic redaction first, the final redaction model runs on-device only, and `synthesizePostCallBrief` accepts sanitized text. The raw text is available in memory during the active review and is omitted from both local history and Firestore.
 - **Brief persistence is opt-in by configuration.** Without Firebase, sanitized sessions stay in `localStorage`; with Firebase, sanitized briefs go to owner-scoped Firestore documents with offline persistence enabled.
 - **No secrets in the bundle.** Only `VITE_*` public config; nothing is hardcoded.
@@ -328,7 +343,7 @@ npm run typecheck  # tsc --noEmit
 
 ## CI/CD and deploy
 
-The site is hosted on Firebase Hosting (project `pulsebrief-cf45e`) at [https://pulsebrief-cf45e.web.app](https://pulsebrief-cf45e.web.app).
+The site is hosted on Firebase Hosting (project `pulsebrief-cf45e`) at [https://pulsebrief-cf45e.firebaseapp.com](https://pulsebrief-cf45e.firebaseapp.com).
 
 **How CI/CD works**
 

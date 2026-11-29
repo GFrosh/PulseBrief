@@ -333,7 +333,7 @@ interface CallOutcome<T> {
 }
 
 /**
- * live  - goal checks and nudges, only useful within a few seconds
+ * live  - goal checks and nudges during the call
  * gate  - the privacy rewrite (the regex pass always runs after it)
  * brief - the post-call brief
  */
@@ -344,11 +344,15 @@ const envMs = (value: unknown, fallback: number): number => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
-/** How long to wait for a model before using the backup engine instead. */
+/**
+ * How long to wait for a model before using the backup engine instead.
+ * On the device we give the model plenty of time to finish: 3 minutes for a
+ * live step and 1 minute for the privacy rewrite. Both can be changed in .env.
+ */
 const TIMEOUT_MS: Record<'device' | 'cloud', Record<CallTier, number>> = {
   device: {
-    live: envMs(import.meta.env.VITE_AI_LOCAL_LIVE_TIMEOUT_MS, 8000),
-    gate: envMs(import.meta.env.VITE_AI_LOCAL_GATE_TIMEOUT_MS, 6000),
+    live: envMs(import.meta.env.VITE_AI_LOCAL_LIVE_TIMEOUT_MS, 180000),
+    gate: envMs(import.meta.env.VITE_AI_LOCAL_GATE_TIMEOUT_MS, 60000),
     brief: 60000,
   },
   cloud: { live: 30000, gate: 20000, brief: 60000 },
