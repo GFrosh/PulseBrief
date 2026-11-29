@@ -310,9 +310,11 @@ export default function App() {
                 ...goal,
                 status: update.status,
                 evidenceSnippet: update.evidenceSnippet ?? goal.evidenceSnippet,
-                updatedBy: goalResult.meta.source === 'CLOUD_GEMINI' || goalResult.meta.source === 'CLOUD_FALLBACK'
-                  ? ('CLOUD_GEMINI' as const)
-                  : ('LOCAL_NANO' as const),
+                updatedBy: goalResult.meta.source === 'DEMO_ENGINE'
+                  ? ('DEMO_ENGINE' as const)
+                  : goalResult.meta.source === 'CLOUD_GEMINI' || goalResult.meta.source === 'CLOUD_FALLBACK'
+                    ? ('CLOUD_GEMINI' as const)
+                    : ('LOCAL_NANO' as const),
                 latencyMs: goalResult.meta.latencyMs,
               };
             });
@@ -655,16 +657,21 @@ export default function App() {
 
     synthBusyRef.current = true;
     stopAll();
-    if (analysisBusyRef.current) {
-      analysisPendingRef.current = true;
-      while (analysisBusyRef.current) await sleep(20);
-    }
     setModalOpen(true);
     setPhase('redacting');
     setBrief(null);
     setRedactionCount(0);
     setSyncStatus('SAVING');
     setError(null);
+
+    // Give a running live check up to 6 seconds to finish. If it is still busy
+    // after that, carry on and do not queue another pass.
+    if (analysisBusyRef.current) {
+      analysisPendingRef.current = true;
+      const deadline = performance.now() + 6000;
+      while (analysisBusyRef.current && performance.now() < deadline) await sleep(20);
+      if (analysisBusyRef.current) analysisPendingRef.current = false;
+    }
 
     try {
       const fullTranscript = buildTranscript(segmentsRef.current);

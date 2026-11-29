@@ -22,7 +22,7 @@ export interface SessionGoal {
   text: string;
   status: GoalStatus;
   evidenceSnippet?: string;
-  updatedBy?: 'LOCAL_NANO' | 'CLOUD_GEMINI';
+  updatedBy?: 'LOCAL_NANO' | 'CLOUD_GEMINI' | 'DEMO_ENGINE';
   latencyMs?: number;
   /** Domain keywords supplied by a scenario, used by the local matching engine. */
   keywords?: string[];
