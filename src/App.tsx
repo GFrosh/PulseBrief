@@ -33,19 +33,23 @@ import {
   checkOnDeviceNanoStatus,
   createEmptyTelemetry,
   evaluateLiveGoals,
+  createLocalPostCallBrief,
   generateLiveFollowUpNudge,
+  isLocalNanoDegraded,
   isCloudReady,
   isDemoEngine,
   mergeTelemetry,
   nudgeFromDraft,
   redactPiiLocally,
+  resetAdaptiveLatencyState,
+  subscribeLocalNanoDegraded,
   synthesizePostCallBrief,
 } from './services/hybridAI';
-import { listLocalSessions, listSessions, saveSession } from './services/sessionStore';
+import { listLocalSessions, listSessions, saveSession, saveSessionLocally } from './services/sessionStore';
 import { getGuestId, isExtensionOrigin, watchAuthSession, type AuthSession } from './config/firebase';
 import styles from './App.module.css';
 
-type ModalPhase = 'ready' | 'redacting' | 'cloud';
+type ModalPhase = 'ready' | 'redacting' | 'review' | 'cloud' | 'saving';
 type MobilePane = 'transcript' | 'goals' | 'copilot';
 const OPEN_CALL_ID = 'OPEN_FREEFORM';
 
@@ -89,6 +93,7 @@ export default function App() {
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [telemetry, setTelemetry] = useState<InferenceTelemetry>(() => createEmptyTelemetry());
   const [routingMode, setRoutingMode] = useState<RoutingMode>('AUTO_HYBRID');
+  const [localNanoDegraded, setLocalNanoDegraded] = useState(isLocalNanoDegraded);
   const [nano, setNano] = useState<NanoAvailability>('CHECKING');
   const [nanoDetail, setNanoDetail] = useState<string>('');
   const [online, setOnline] = useState<boolean>(() => navigator.onLine);
@@ -117,6 +122,8 @@ export default function App() {
   const [phase, setPhase] = useState<ModalPhase>('ready');
   const [brief, setBrief] = useState<PostCallBrief | null>(null);
   const [redactionCount, setRedactionCount] = useState(0);
+  const [reviewTranscript, setReviewTranscript] = useState('');
+  const [rawTranscript, setRawTranscript] = useState('');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('SAVING');
 
   const scenario = getScenario(scenarioId === OPEN_CALL_ID ? INITIAL_SCENARIO_ID : scenarioId);
@@ -156,6 +163,15 @@ export default function App() {
   useEffect(() => {
     nanoRef.current = nano;
   }, [nano]);
+
+  useEffect(
+    () => subscribeLocalNanoDegraded((degraded) => {
+      setLocalNanoDegraded(degraded);
+      telemetryRef.current = { ...telemetryRef.current, localNanoDegraded: degraded };
+      setTelemetry(telemetryRef.current);
+    }),
+    [],
+  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -351,7 +367,12 @@ export default function App() {
             );
           });
         } else {
-          pushActivity(goalResult.meta.source, 'GOAL_CHECK', 'Goal sweep · no change', goalResult.meta.latencyMs);
+          pushActivity(
+            goalResult.meta.source,
+            'GOAL_CHECK',
+            `${goalResult.meta.routingReason ? `${goalResult.meta.routingReason} · ` : ''}Goal sweep · no change`,
+            goalResult.meta.latencyMs,
+          );
         }
 
         const nudge = nudgeFromDraft(nudgeResult.data, nudgeResult.meta);
@@ -364,11 +385,16 @@ export default function App() {
           pushActivity(
             nudgeResult.meta.source,
             'NUDGE',
-            `Follow-up · ${nudge.triggerType.replace(/_/g, ' ').toLowerCase()}`,
+            `${nudgeResult.meta.routingReason ? `${nudgeResult.meta.routingReason} · ` : ''}Follow-up · ${nudge.triggerType.replace(/_/g, ' ').toLowerCase()}`,
             nudgeResult.meta.latencyMs,
           );
         } else {
-          pushActivity(nudgeResult.meta.source, 'NUDGE', 'Nudge sweep · quiet', nudgeResult.meta.latencyMs);
+          pushActivity(
+            nudgeResult.meta.source,
+            'NUDGE',
+            `${nudgeResult.meta.routingReason ? `${nudgeResult.meta.routingReason} · ` : ''}Nudge sweep · quiet`,
+            nudgeResult.meta.latencyMs,
+          );
         }
       } while (analysisPendingRef.current);
     } catch (analysisError) {
@@ -468,6 +494,7 @@ export default function App() {
 
   const resetSession = useCallback(() => {
     stopAll();
+    resetAdaptiveLatencyState();
     analysisGenerationRef.current += 1;
     analysisPendingRef.current = false;
     manualSpeakerRef.current = null;
@@ -482,6 +509,8 @@ export default function App() {
     turnCountRef.current = 0;
     setElapsed(0);
     setBrief(null);
+    setReviewTranscript('');
+    setRawTranscript('');
     setModalOpen(false);
     setRedactionCount(0);
     setSyncStatus('SAVING');
@@ -687,6 +716,8 @@ export default function App() {
         };
       });
       setRedactionCount(redaction.data.redactionCount);
+      setRawTranscript(fullTranscript);
+      setReviewTranscript(redaction.data.sanitizedTranscript);
       pushActivity(
         redaction.meta.source,
         'PII_GATE',
@@ -695,52 +726,147 @@ export default function App() {
       );
 
       if (!CAPTURE_MODE) await sleep(650);
-      setPhase('cloud');
+      setPhase('review');
+      pushActivity(
+        redaction.meta.source,
+        'PRIVACY_REVIEW',
+        'On-device redaction complete · waiting for transcript approval',
+        redaction.meta.latencyMs,
+      );
+    } catch (synthesisError) {
+      console.error('[PulseBrief] Post-call pipeline failed', synthesisError);
+      setError('The local privacy gate failed. Check the console, then try again.');
+      setModalOpen(false);
+      setPhase('ready');
+    } finally {
+      synthBusyRef.current = false;
+    }
+  }, [applyTelemetry, authSession.uid, pushActivity, stopAll]);
 
-      // Step 2 — cloud synthesis, sanitized text only.
+  const createReviewContext = useCallback((transcript: string, count: number) => ({
+    company: scenarioId === OPEN_CALL_ID ? 'Open Call' : scenario.company,
+    contact: scenarioId === OPEN_CALL_ID ? 'Guest' : scenario.contact,
+    role: scenarioId === OPEN_CALL_ID ? 'Freeform conversation' : scenario.role,
+    rawTranscript: transcript,
+    redactionCount: count,
+  }), [scenario, scenarioId]);
+
+  const handleApproveAndSynthesize = useCallback(async () => {
+    if (synthBusyRef.current || phase !== 'review') return;
+    synthBusyRef.current = true;
+    setError(null);
+    const safetyPass = applyDeterministicRedaction(reviewTranscript);
+    const approvedTranscript = safetyPass.sanitizedTranscript;
+    const finalRedactionCount = redactionCount + safetyPass.redactionCount;
+    setReviewTranscript(approvedTranscript);
+    setRedactionCount(finalRedactionCount);
+    setPhase('cloud');
+
+    try {
+      if (safetyPass.redactionCount > 0) {
+        applyTelemetry((previous) => ({
+          ...previous,
+          piiEntitiesRedactedLocally: previous.piiEntitiesRedactedLocally + safetyPass.redactionCount,
+        }));
+      }
       const synthesis = await synthesizePostCallBrief(
-        redaction.data.sanitizedTranscript,
+        approvedTranscript,
         goalsRef.current,
         telemetryRef.current,
-        {
-          company: scenarioId === OPEN_CALL_ID ? 'Open Call' : scenario.company,
-          contact: scenarioId === OPEN_CALL_ID ? 'Guest' : scenario.contact,
-          role: scenarioId === OPEN_CALL_ID ? 'Freeform conversation' : scenario.role,
-          rawTranscript: fullTranscript,
-          redactionCount: redaction.data.redactionCount,
-        },
+        createReviewContext(rawTranscript, finalRedactionCount),
       );
 
-      recordCall(synthesis.meta.source, synthesis.meta.latencyMs, redaction.data.sanitizedTranscript);
+      recordCall(synthesis.meta.source, synthesis.meta.latencyMs, approvedTranscript);
       pushActivity(
         synthesis.meta.source,
         'SYNTHESIS',
-        `Brief synthesized · ${Math.round(redaction.data.sanitizedTranscript.length / 4)} tokens in`,
+        `Brief synthesized · ${Math.round(approvedTranscript.length / 4)} tokens in`,
         synthesis.meta.latencyMs,
       );
 
       const draft: PostCallBrief = {
         ...synthesis.data,
+        sanitizedTranscript: approvedTranscript,
+        rawTranscript,
+        redactionCount: finalRedactionCount,
         telemetry: telemetryRef.current,
         syncStatus: 'SAVING',
       };
       setBrief(draft);
       setPhase('ready');
-
       const persisted = await saveSession(draft, authSession.uid);
       setSyncStatus(persisted);
       setBrief((previous) => (previous ? { ...previous, syncStatus: persisted } : previous));
       const updatedList = await listSessions(authSession.uid);
       setSavedCount(updatedList.length);
     } catch (synthesisError) {
-      console.error('[PulseBrief] Post-call pipeline failed', synthesisError);
-      setError('The synthesis pipeline failed. Check the console, then try again.');
-      setModalOpen(false);
-      setPhase('ready');
+      console.error('[PulseBrief] Cloud synthesis failed', synthesisError);
+      setError('Cloud synthesis failed. Your sanitized transcript is still available to review and retry.');
+      setPhase('review');
     } finally {
       synthBusyRef.current = false;
     }
-  }, [applyTelemetry, authSession.uid, pushActivity, recordCall, scenario, scenarioId, stopAll]);
+  }, [
+    applyTelemetry,
+    authSession.uid,
+    createReviewContext,
+    phase,
+    pushActivity,
+    rawTranscript,
+    recordCall,
+    redactionCount,
+    reviewTranscript,
+  ]);
+
+  const handleSkipCloud = useCallback(async () => {
+    if (synthBusyRef.current || phase !== 'review') return;
+    synthBusyRef.current = true;
+    setError(null);
+    const safetyPass = applyDeterministicRedaction(reviewTranscript);
+    const approvedTranscript = safetyPass.sanitizedTranscript;
+    const finalRedactionCount = redactionCount + safetyPass.redactionCount;
+    setReviewTranscript(approvedTranscript);
+    setRedactionCount(finalRedactionCount);
+    setPhase('saving');
+
+    try {
+      if (safetyPass.redactionCount > 0) {
+        applyTelemetry((previous) => ({
+          ...previous,
+          piiEntitiesRedactedLocally: previous.piiEntitiesRedactedLocally + safetyPass.redactionCount,
+        }));
+      }
+      const draft = createLocalPostCallBrief(
+        approvedTranscript,
+        goalsRef.current,
+        telemetryRef.current,
+        createReviewContext(rawTranscript, finalRedactionCount),
+      );
+      const persisted = saveSessionLocally(draft, authSession.uid);
+      const savedBrief = { ...draft, syncStatus: persisted };
+      setBrief(savedBrief);
+      setSyncStatus(persisted);
+      setPhase('ready');
+      const updatedList = await listSessions(authSession.uid);
+      setSavedCount(updatedList.length);
+      pushActivity('DEMO_ENGINE', 'LOCAL_SAVE', 'Sanitized transcript and goal outcomes saved locally · no cloud AI call', 0);
+    } catch (saveError) {
+      console.error('[PulseBrief] Local-only save failed', saveError);
+      setError('Local save failed. Your sanitized transcript is still available to review and retry.');
+      setPhase('review');
+    } finally {
+      synthBusyRef.current = false;
+    }
+  }, [
+    applyTelemetry,
+    authSession.uid,
+    createReviewContext,
+    phase,
+    pushActivity,
+    rawTranscript,
+    redactionCount,
+    reviewTranscript,
+  ]);
 
   const endCallRef = useRef(handleEndCall);
   endCallRef.current = handleEndCall;
@@ -924,7 +1050,8 @@ export default function App() {
   const coveredCount = goals.filter((goal) => goal.status === 'covered').length;
   const activeNudgeCount = nudges.filter((nudge) => !nudge.dismissed).length;
   const demoMode = isDemoEngine;
-  const localActive = demoMode || routingMode === 'FORCE_LOCAL' || !online || (routingMode === 'AUTO_HYBRID' && nano === 'AVAILABLE');
+  const localActive = demoMode || routingMode === 'FORCE_LOCAL' || !online
+    || (routingMode === 'AUTO_HYBRID' && nano === 'AVAILABLE' && !localNanoDegraded);
   const micSupported = isLiveMicSupported();
   const scriptedSeconds = scenarioDurationSeconds(scenario, speed);
 
@@ -935,6 +1062,7 @@ export default function App() {
         onRoutingModeChange={handleRoutingMode}
         telemetry={telemetry}
         nanoStatus={nano}
+        localNanoDegraded={localNanoDegraded}
         online={online}
         simulated={demoMode}
         cloudReady={isCloudReady()}
@@ -1032,7 +1160,7 @@ export default function App() {
             simulating={simulating}
             micSupported={micSupported}
             canSynthesize={segments.length > 0}
-            synthesizing={phase === 'redacting' || phase === 'cloud'}
+            synthesizing={phase !== 'ready'}
             elapsedLabel={formatElapsed(elapsed)}
             sessionTitle={scenarioId === OPEN_CALL_ID ? 'Open / Freeform Call' : scenario.company}
             sessionMeta={scenarioId === OPEN_CALL_ID ? 'No preset goals' : `${scenario.contact} · ${scenario.role}`}
@@ -1066,6 +1194,12 @@ export default function App() {
         brief={brief}
         redactionCount={redactionCount}
         syncStatus={syncStatus}
+        sanitizedTranscript={reviewTranscript}
+        rawTranscript={rawTranscript}
+        error={error}
+        onSanitizedTranscriptChange={setReviewTranscript}
+        onApproveAndSynthesize={handleApproveAndSynthesize}
+        onSkipCloud={handleSkipCloud}
         onClose={handleBriefModalClose}
       />
 

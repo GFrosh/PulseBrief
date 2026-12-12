@@ -8,6 +8,7 @@ interface TopBarProps {
   onRoutingModeChange: (mode: RoutingMode) => void;
   telemetry: InferenceTelemetry;
   nanoStatus: NanoAvailability;
+  localNanoDegraded: boolean;
   online: boolean;
   simulated: boolean;
   cloudReady: boolean;
@@ -32,6 +33,7 @@ function resolvePill(
   routingMode: RoutingMode,
   nanoStatus: NanoAvailability,
   simulated: boolean,
+  localNanoDegraded: boolean,
 ): { tone: PillTone; label: string; detail: string } {
   const realNanoReady = !simulated && nanoStatus === 'AVAILABLE';
 
@@ -72,6 +74,13 @@ function resolvePill(
       detail: 'On-device Gemini Nano is not ready on this machine. Switch to Auto Hybrid for cloud fallback.',
     };
   }
+  if (localNanoDegraded && routingMode === 'AUTO_HYBRID') {
+    return {
+      tone: 'cloud',
+      label: 'Adaptive: Cloud fallback',
+      detail: 'Gemini Nano exceeded the live latency threshold. AUTO_HYBRID now routes live calls to regex-masked Cloud Gemini; the privacy gate remains on-device.',
+    };
+  }
   if (realNanoReady) {
     return {
       tone: 'local',
@@ -105,6 +114,7 @@ export default function TopBar({
   onRoutingModeChange,
   telemetry,
   nanoStatus,
+  localNanoDegraded,
   online,
   simulated,
   cloudReady,
@@ -115,7 +125,7 @@ export default function TopBar({
   onOpenHistory,
   onOpenAccount,
 }: TopBarProps) {
-  const pill = resolvePill(online, routingMode, nanoStatus, simulated);
+  const pill = resolvePill(online, routingMode, nanoStatus, simulated, localNanoDegraded);
   const avgLocal = averageLocalLatency(telemetry.localLatenciesMs);
   const isSignedIn = !authSession.isAnonymous;
 

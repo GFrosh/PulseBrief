@@ -108,6 +108,19 @@ export async function saveSession(brief: PostCallBrief, ownerUid?: string): Prom
   }
 }
 
+/** Save a brief to this browser only, without attempting Firebase Auth or Firestore. */
+export function saveSessionLocally(brief: PostCallBrief, ownerUid?: string): SyncStatus {
+  const id = `session_${typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
+  const savedBrief: PostCallBrief = { ...brief, rawTranscript: '', syncStatus: 'LOCAL_ONLY' };
+  writeLocal([{
+    id,
+    savedAt: new Date().toISOString(),
+    ownerUid,
+    brief: savedBrief,
+  }, ...readLocal()]);
+  return 'LOCAL_ONLY';
+}
+
 /** Recent briefs for the current identity (best-effort; local cache always works). */
 export async function listSessions(ownerUid?: string): Promise<StoredSession[]> {
   if (!isFirebaseConfigured || !db) {

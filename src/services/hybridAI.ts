@@ -325,11 +325,34 @@ function pickModel(mode: RoutingMode, nano: NanoAvailability, set: ModelSet): {
   return { model: set.onlyCloud, source: 'CLOUD_FALLBACK' };
 }
 
+let localNanoDegraded = false;
+const adaptiveStateListeners = new Set<(degraded: boolean) => void>();
+
+function setLocalNanoDegraded(degraded: boolean): void {
+  if (localNanoDegraded === degraded) return;
+  localNanoDegraded = degraded;
+  adaptiveStateListeners.forEach((listener) => listener(degraded));
+}
+
+export function isLocalNanoDegraded(): boolean {
+  return localNanoDegraded;
+}
+
+export function subscribeLocalNanoDegraded(listener: (degraded: boolean) => void): () => void {
+  adaptiveStateListeners.add(listener);
+  return () => adaptiveStateListeners.delete(listener);
+}
+
+export function resetAdaptiveLatencyState(): void {
+  setLocalNanoDegraded(false);
+}
+
 interface CallOutcome<T> {
   data: T;
   source: InferenceSource;
   latencyMs: number;
   promptTokens: number;
+  routingReason?: string;
 }
 
 /**
@@ -343,6 +366,11 @@ const envMs = (value: unknown, fallback: number): number => {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
+
+export const LOCAL_NANO_SLOW_THRESHOLD_MS = envMs(
+  import.meta.env.VITE_AI_LOCAL_SLOW_THRESHOLD_MS,
+  5000,
+);
 
 /** How long to wait for a model before using the backup engine instead. */
 const TIMEOUT_MS: Record<'device' | 'cloud', Record<CallTier, number>> = {
@@ -376,6 +404,11 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_
   });
 }
 
+function recentMaskedTurns(transcript: string, maxTurns: number, maxCharacters: number): string {
+  const masked = applyDeterministicRedaction(transcript).sanitizedTranscript;
+  return masked.split('\n').slice(-maxTurns).join('\n').slice(-maxCharacters);
+}
+
 async function runModel<T>(
   mode: RoutingMode,
   nano: NanoAvailability,
@@ -386,37 +419,95 @@ async function runModel<T>(
   const sets = models();
   if (!sets) return null;
 
-  const { source } = pickModel(mode, nano, sets.fallback);
+  const adaptiveCloudFallback = mode === 'AUTO_HYBRID' && tier === 'live' && localNanoDegraded;
+  const effectiveNano = adaptiveCloudFallback ? 'UNAVAILABLE' : nano;
+  const { source } = pickModel(mode, effectiveNano, sets.fallback);
   const onDevice = source === 'LOCAL_NANO';
   const countsAsLiveDeviceCall = onDevice && tier === 'live';
+  const routingReason = adaptiveCloudFallback
+    ? `LOCAL_NANO_SLOW (>${LOCAL_NANO_SLOW_THRESHOLD_MS}ms) -> CLOUD_FALLBACK (regex-masked)`
+    : undefined;
 
   // A slow on-device model keeps working after we stop waiting for it. Do not
   // queue more live calls behind it: use the backup engine until it is free.
   if (countsAsLiveDeviceCall && liveDeviceCalls >= MAX_LIVE_DEVICE_CALLS) return null;
 
   const limitMs = TIMEOUT_MS[onDevice ? 'device' : 'cloud'][tier];
-  const started = performance.now();
+  const deadlineMs = Date.now() + limitMs;
 
   // One try on one project. A second try (after a failure) only gets the time
   // that is left, so a step never waits longer than its limit in total.
-  const attempt = (set: ModelSet) => (): Promise<Awaited<ReturnType<GenerativeModel['generateContent']>> | typeof TIMED_OUT> => {
-    const { model } = pickModel(mode, nano, set);
-    const work = Promise.resolve().then(() => model.generateContent(prompt));
-    if (countsAsLiveDeviceCall) {
-      liveDeviceCalls += 1;
-      const release = (): void => {
-        liveDeviceCalls = Math.max(0, liveDeviceCalls - 1);
-      };
-      work.then(release, release);
+  const attempt = (set: ModelSet) => (): Promise<
+    { response: Awaited<ReturnType<GenerativeModel['generateContent']>>; durationMs: number } | typeof TIMED_OUT
+  > => {
+    const { model } = pickModel(mode, effectiveNano, set);
+    if (countsAsLiveDeviceCall) liveDeviceCalls += 1;
+    const canDegrade = countsAsLiveDeviceCall
+      && mode === 'AUTO_HYBRID'
+      && typeof navigator !== 'undefined'
+      && navigator.onLine;
+    const startMs = performance.now();
+    let inference: ReturnType<GenerativeModel['generateContent']>;
+    try {
+      inference = model.generateContent(prompt);
+    } catch (error) {
+      const durationMs = Math.max(0, Math.round(performance.now() - startMs));
+      if (canDegrade && durationMs > LOCAL_NANO_SLOW_THRESHOLD_MS) setLocalNanoDegraded(true);
+      if (countsAsLiveDeviceCall) liveDeviceCalls = Math.max(0, liveDeviceCalls - 1);
+      throw error;
     }
-    const remainingMs = Math.max(1500, limitMs - (performance.now() - started));
-    return withTimeout(work, remainingMs);
+
+    let degradationTimer: number | undefined;
+    if (canDegrade) {
+      degradationTimer = window.setTimeout(
+        () => {
+          if (typeof navigator !== 'undefined' && navigator.onLine) setLocalNanoDegraded(true);
+        },
+        LOCAL_NANO_SLOW_THRESHOLD_MS,
+      );
+    }
+
+    const work = Promise.resolve(inference).then(
+      (response) => {
+        const durationMs = Math.max(0, Math.round(performance.now() - startMs));
+        if (degradationTimer !== undefined) window.clearTimeout(degradationTimer);
+        if (
+          canDegrade
+          && typeof navigator !== 'undefined'
+          && navigator.onLine
+          && durationMs > LOCAL_NANO_SLOW_THRESHOLD_MS
+        ) {
+          setLocalNanoDegraded(true);
+        }
+        return { response, durationMs };
+      },
+      (error: unknown) => {
+        const durationMs = Math.max(0, Math.round(performance.now() - startMs));
+        if (degradationTimer !== undefined) window.clearTimeout(degradationTimer);
+        if (
+          canDegrade
+          && typeof navigator !== 'undefined'
+          && navigator.onLine
+          && durationMs > LOCAL_NANO_SLOW_THRESHOLD_MS
+        ) {
+          setLocalNanoDegraded(true);
+        }
+        throw error;
+      },
+    );
+    if (countsAsLiveDeviceCall) {
+      work.then(
+        () => { liveDeviceCalls = Math.max(0, liveDeviceCalls - 1); },
+        () => { liveDeviceCalls = Math.max(0, liveDeviceCalls - 1); },
+      );
+    }
+    return withTimeout(work, Math.max(1500, deadlineMs - Date.now()));
   };
 
   try {
     // Nano-only calls never reach a cloud project, so there is nothing to switch.
     const primarySet = mode === 'FORCE_LOCAL' ? null : sets.primary;
-    const { value: response } = await callWithFallback({
+    const { value: result } = await callWithFallback({
       primary: primarySet ? attempt(primarySet) : null,
       fallback: attempt(sets.fallback),
       breaker: primaryBreaker,
@@ -424,13 +515,13 @@ async function runModel<T>(
       onSwitch: (kind, error) =>
         console.warn(`[PulseBrief] Primary AI project failed (${kind}) — switching to the main project.`, error),
     });
-    if (response === TIMED_OUT) {
+    if (result === TIMED_OUT) {
       console.warn(
         `[PulseBrief] ${source} took longer than ${limitMs / 1000}s — using the backup engine for this step.`,
       );
       return null;
     }
-    const text = response.response.text();
+    const text = result.response.response.text();
     const parsed = parse(text);
     if (parsed === null) {
       console.warn('[PulseBrief] Model response was not valid JSON — falling back locally.', text.slice(0, 240));
@@ -439,8 +530,9 @@ async function runModel<T>(
     return {
       data: parsed,
       source,
-      latencyMs: Math.round(performance.now() - started),
+      latencyMs: result.durationMs,
       promptTokens: estimateTokens(prompt) + estimateTokens(text),
+      routingReason,
     };
   } catch (error) {
     console.warn('[PulseBrief] Model call failed — falling back to the local engine.', error);
@@ -881,6 +973,16 @@ function buildLocalBrief(
   };
 }
 
+export function createLocalPostCallBrief(
+  sanitizedTranscript: string,
+  goals: SessionGoal[],
+  telemetry: InferenceTelemetry,
+  context: BriefContext = {},
+): PostCallBrief {
+  const brief = buildLocalBrief(sanitizedTranscript, goals, telemetry, context, 0);
+  return { ...brief, engine: 'DEMO_ENGINE', cloudLatencyMs: 0 };
+}
+
 /* --------------------------------------------------------------------------
    Op 1 — live goal tracking
    -------------------------------------------------------------------------- */
@@ -921,7 +1023,9 @@ export async function evaluateLiveGoals(
     '',
     `GOALS:\n${pending.map((goal) => `- ${goal.id}: ${goal.text} (current: ${goal.status})`).join('\n')}`,
     '',
-    `TRANSCRIPT:\n${recentTranscript.slice(-6000)}`,
+    `TRANSCRIPT:\n${localNanoDegraded && routingMode === 'AUTO_HYBRID'
+      ? recentMaskedTurns(recentTranscript, 4, 2400)
+      : recentMaskedTurns(recentTranscript, 12, 6000)}`,
   ].join('\n');
 
   const remote = await runModel<GoalUpdatePayload>(routingMode, nanoStatus, prompt, (raw) => {
@@ -946,14 +1050,19 @@ export async function evaluateLiveGoals(
         source: remote.source,
         latencyMs: remote.latencyMs,
         tokens: remote.promptTokens,
-        fallbackReason: remote.source === 'CLOUD_FALLBACK' ? 'On-device model unavailable' : undefined,
+        fallbackReason: remote.routingReason ?? (remote.source === 'CLOUD_FALLBACK' ? 'On-device model unavailable' : undefined),
+        routingReason: remote.routingReason,
       },
     };
   }
 
   const simulatedLatency = jitter(160, 340);
   await sleep(simulatedLatency);
-  return localEvaluateGoals(recentTranscript, goals, simulatedLatency);
+  return localEvaluateGoals(
+    recentMaskedTurns(recentTranscript, 12, 6000),
+    goals,
+    simulatedLatency,
+  );
 }
 
 /* --------------------------------------------------------------------------
@@ -985,7 +1094,9 @@ export async function generateLiveFollowUpNudge(
     '',
     `OPEN GOALS:\n${goals.filter((goal) => goal.status !== 'covered').map((goal) => `- ${goal.text}`).join('\n') || '- none'}`,
     '',
-    `TRANSCRIPT:\n${recentTranscript.slice(-2500)}`,
+    `TRANSCRIPT:\n${localNanoDegraded && routingMode === 'AUTO_HYBRID'
+      ? recentMaskedTurns(recentTranscript, 4, 1800)
+      : recentMaskedTurns(recentTranscript, 8, 2500)}`,
   ].join('\n');
 
   const remote = await runModel<NudgeDraft>(routingMode, nanoStatus, prompt, (raw) => {
@@ -1009,14 +1120,15 @@ export async function generateLiveFollowUpNudge(
         source: remote.source,
         latencyMs: remote.latencyMs,
         tokens: remote.promptTokens,
-        fallbackReason: remote.source === 'CLOUD_FALLBACK' ? 'On-device model unavailable' : undefined,
+        fallbackReason: remote.routingReason ?? (remote.source === 'CLOUD_FALLBACK' ? 'On-device model unavailable' : undefined),
+        routingReason: remote.routingReason,
       },
     };
   }
 
   const simulatedLatency = jitter(180, 420);
   await sleep(simulatedLatency);
-  return localNudge(recentTranscript, goals, simulatedLatency, turnCount);
+  return localNudge(recentMaskedTurns(recentTranscript, 8, 2500), goals, simulatedLatency, turnCount);
 }
 
 /* --------------------------------------------------------------------------
@@ -1256,6 +1368,7 @@ export function createEmptyTelemetry(): InferenceTelemetry {
     localLatenciesMs: [],
     cloudLatencyMs: null,
     estimatedTokensSavedLocally: 0,
+    localNanoDegraded: false,
   };
 }
 

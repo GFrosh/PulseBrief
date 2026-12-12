@@ -61,6 +61,7 @@ export interface InferenceTelemetry {
   localLatenciesMs: number[];
   cloudLatencyMs: number | null;
   estimatedTokensSavedLocally: number;
+  localNanoDegraded: boolean;
 }
 
 export type SyncStatus = 'SYNCED' | 'QUEUED_OFFLINE' | 'LOCAL_ONLY' | 'SAVING';
@@ -106,6 +107,7 @@ export interface InferenceMeta {
   latencyMs: number;
   tokens: number;
   fallbackReason?: string;
+  routingReason?: string;
 }
 
 export interface InferenceResult<T> {

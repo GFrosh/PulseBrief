@@ -5,10 +5,16 @@ import styles from './PostCallBriefModal.module.css';
 
 interface PostCallBriefModalProps {
   open: boolean;
-  phase: 'redacting' | 'cloud' | 'ready';
+  phase: 'redacting' | 'review' | 'cloud' | 'saving' | 'ready';
   brief: PostCallBrief | null;
   redactionCount: number;
   syncStatus: SyncStatus;
+  sanitizedTranscript: string;
+  rawTranscript: string;
+  error: string | null;
+  onSanitizedTranscriptChange: (transcript: string) => void;
+  onApproveAndSynthesize: () => void;
+  onSkipCloud: () => void;
   onClose: () => void;
 }
 
@@ -41,6 +47,12 @@ export default function PostCallBriefModal({
   brief,
   redactionCount,
   syncStatus,
+  sanitizedTranscript,
+  rawTranscript,
+  error,
+  onSanitizedTranscriptChange,
+  onApproveAndSynthesize,
+  onSkipCloud,
   onClose,
 }: PostCallBriefModalProps) {
   const [showRaw, setShowRaw] = useState(false);
@@ -96,7 +108,17 @@ export default function PostCallBriefModal({
               Post-call brief
             </span>
             {brief && <h2 className={styles.title}>{brief.title}</h2>}
-            {!brief && <h2 className={styles.title}>Synthesizing your brief…</h2>}
+            {!brief && (
+              <h2 className={styles.title}>
+                {phase === 'review'
+                  ? 'Review sanitized transcript'
+                  : phase === 'saving'
+                    ? 'Saving local brief…'
+                    : phase === 'redacting'
+                      ? 'Redacting transcript locally…'
+                      : 'Synthesizing your brief…'}
+              </h2>
+            )}
             {brief && (
               <p className={styles.metaLine}>
                 {brief.contact} · generated {new Date(brief.createdAt).toLocaleTimeString('en-US', { hour12: false })}
@@ -106,7 +128,11 @@ export default function PostCallBriefModal({
             )}
             {!brief && (
               <p className={styles.metaLine}>
-                Two steps: local privacy gate, then cloud synthesis on sanitized text only.
+                {phase === 'review'
+                  ? 'Nothing is sent to Cloud Gemini until you approve the edited transcript.'
+                  : phase === 'saving'
+                    ? 'Saving your sanitized transcript and goal outcomes in this browser.'
+                    : 'On-device privacy gate runs before any optional cloud synthesis.'}
               </p>
             )}
           </div>
@@ -133,7 +159,9 @@ export default function PostCallBriefModal({
               <span className={styles.stepText}>
                 {phase === 'redacting'
                   ? 'Redacting PII locally before cloud escalation…'
-                  : `PII masked before upload${redactionCount ? ` — ${redactionCount} sensitive items` : ' — no PII found'}`}
+                  : phase === 'review'
+                    ? `Redaction complete · ${redactionCount} sensitive items masked`
+                    : `PII masked before upload${redactionCount ? ` — ${redactionCount} sensitive items` : ' — no PII found'}`}
               </span>
             </div>
           </div>
@@ -157,9 +185,13 @@ export default function PostCallBriefModal({
               <span className={styles.stepText}>
                 {phase === 'cloud'
                   ? 'Escalating sanitized transcript to Cloud Gemini…'
+                  : phase === 'saving'
+                    ? 'Saving without calling Cloud Gemini'
                   : step2Done
                     ? 'Brief synthesized from sanitized text only'
-                    : 'Waiting for the privacy gate'}
+                    : phase === 'review'
+                      ? 'Waiting for your approval'
+                      : 'Waiting for the privacy gate'}
               </span>
             </div>
           </div>
@@ -176,7 +208,67 @@ export default function PostCallBriefModal({
         </div>
 
         <div className={styles.body}>
-          {!brief ? (
+          {phase === 'review' ? (
+            <div className={styles.content}>
+              <div className={styles.reviewBadge} role="status">
+                <span aria-hidden="true">✓</span>
+                On-device redaction complete. Review or edit below before sending to Cloud Gemini.
+              </div>
+              <section className={styles.section}>
+                <div className={styles.sectionHead}>
+                  <h3 className={styles.sectionTitle}>Sanitized transcript</h3>
+                  <div className={styles.diffToggle} role="group" aria-label="Transcript comparison">
+                    <button
+                      type="button"
+                      className={`${styles.diffOption} ${!showRaw ? styles.diffActive : ''}`}
+                      onClick={() => setShowRaw(false)}
+                      aria-pressed={!showRaw}
+                    >
+                      Sanitized
+                    </button>
+                    <button
+                      type="button"
+                      className={`${styles.diffOption} ${showRaw ? styles.diffActive : ''}`}
+                      onClick={() => setShowRaw(true)}
+                      disabled={!rawTranscript.trim()}
+                      aria-pressed={showRaw}
+                    >
+                      {rawTranscript.trim() ? 'Raw comparison' : 'Raw unavailable'}
+                    </button>
+                  </div>
+                </div>
+                <label className={styles.editorLabel} htmlFor="sanitized-transcript-editor">
+                  Edit the text that may be sent. Any emails, phone numbers, addresses, or IDs you add will be regex-masked again before approval.
+                </label>
+                <textarea
+                  id="sanitized-transcript-editor"
+                  className={styles.transcriptEditor}
+                  value={sanitizedTranscript}
+                  onChange={(event) => onSanitizedTranscriptChange(event.target.value)}
+                  spellCheck={false}
+                  aria-label="Editable sanitized transcript"
+                />
+                {showRaw && (
+                  <div className={styles.rawComparison}>
+                    <strong>Raw transcript · local comparison only</strong>
+                    <pre>{rawTranscript}</pre>
+                  </div>
+                )}
+                <p className={styles.transcriptNote}>
+                  Review the actual text above. The raw comparison is displayed locally and is never included in the cloud request.
+                </p>
+              </section>
+              {error && <p className={styles.reviewError} role="alert">{error}</p>}
+              <div className={styles.footActions}>
+                <button type="button" className={styles.secondary} onClick={onSkipCloud}>
+                  Skip Cloud (Save Local Only)
+                </button>
+                <button type="button" className={styles.primary} onClick={onApproveAndSynthesize}>
+                  Approve &amp; Synthesize in Cloud
+                </button>
+              </div>
+            </div>
+          ) : !brief ? (
             <div className={styles.skeletonWrap}>
               <div className={styles.skeletonLine} style={{ width: '72%' }} />
               <div className={styles.skeletonLine} style={{ width: '94%' }} />
@@ -187,7 +279,11 @@ export default function PostCallBriefModal({
                 ))}
               </div>
               <p className={styles.skeletonNote}>
-                The cloud request is built only after every [REDACTED_*] placeholder is in place.
+                {phase === 'redacting'
+                  ? 'Transcript content stays on this device during the privacy gate.'
+                  : phase === 'saving'
+                    ? 'No cloud AI request will be made for this save.'
+                    : 'Cloud synthesis starts only after you approve the sanitized transcript.'}
               </p>
             </div>
           ) : (
