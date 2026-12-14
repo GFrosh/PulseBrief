@@ -208,7 +208,7 @@ export default function GoalSidebar({
                     <svg viewBox="0 0 12 12" width="9" height="9" aria-hidden="true">
                       <path d="M6.8 1 2.4 7h2.4L5 11l4.6-6.4H7.2L6.8 1Z" fill="currentColor" />
                     </svg>
-                    Nano · {goal.latencyMs ?? 0}ms
+                    {goal.updatedBy === 'DEMO_ENGINE' ? 'Backup engine' : goal.updatedBy === 'CLOUD_GEMINI' ? 'Cloud Gemini' : 'Nano'} · {goal.latencyMs ?? 0}ms
                   </span>
                   <span className={styles.metaDim}>evidence quoted</span>
                 </div>
