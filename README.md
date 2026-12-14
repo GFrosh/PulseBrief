@@ -71,7 +71,7 @@ If Nano is missing, still downloading, or the machine is offline, the app degrad
 
 1. **Capture:** `TabAudioCapture` in `src/services/speechService.ts` asks you to share a browser tab and optionally opens the microphone. Web Audio creates separate temporary tracks for each input in memory. The audio meters show whether the tab and mic are producing sound.
 2. **Recognize:** PulseBrief starts one `LiveMicRecorder` per track. Tab results are labeled **Guest** and mic results **You**, so speaker identity comes from the audio source instead of a volume guess. Interim results appear as partial lines; final results become transcript segments. The regular **Start live mic** button uses the device microphone directly.
-3. **Update the co-pilot:** `src/App.tsx` stores each final segment in React state, which renders in `LiveTranscript`. The same final segment schedules goal analysis and a possible follow-up question through `hybridAI.ts`.
+3. **Update the co-pilot:** `useAudioCapture` owns capture and transcript events, while `useLiveAnalysis` stores final segments and schedules goal analysis and follow-up questions through `hybridAI.ts`.
 4. **End the call:** the transcript is redacted locally, then the sanitized text can be sent for the post-call brief. Audio itself is not saved or sent by PulseBrief.
 
 If the tab meter moves but no words appear, check that you selected **Share tab audio** and that your browser supports speech recognition from an audio track. PulseBrief reports when the browser cannot start recognition on the shared audio.
@@ -83,7 +83,7 @@ If the tab meter moves but no words appear, check that you selected **Share tab 
 3. **Privacy gate** — a **deterministic regex pass masks known PII first**. Gemini Nano then sees that already-masked text and is asked to return a full rewritten transcript with any remaining entities replaced. The app keeps that rewrite only when it is at least 60% as long as the input (so a truncated or summarised reply is dropped). A second regex pass always runs on whatever text remains. The privacy gate uses `ONLY_ON_DEVICE` even if the rest of the session is in cloud mode.
 4. **Cloud synthesis** — the sanitized transcript goes to `gemini-3.8-flash` with `InferenceMode.ONLY_IN_CLOUD`. Result: five bullet summary, structured CRM fields, personalized follow-up email.
 
-Each live analysis pass makes **two** model requests in parallel (goals and a follow-up nudge). Live prompts are regex-masked first in `App.tsx` so raw PII is not sent even when live traffic uses the cloud.
+Each live analysis pass makes **two** model requests in parallel (goals and a follow-up nudge). Live prompts are regex-masked in the AI service before inference so raw PII is not sent even when live traffic uses the cloud.
 
 Routing mode is user-selectable, which is how judges can watch the split live:
 
@@ -224,7 +224,7 @@ Deep links for screenshots / verification:
 
 ## Where the Firebase AI Logic code lives
 
-`src/services/hybridAI.ts` is the single place where the hybrid routing happens:
+`src/services/hybridAI.ts` preserves the public API as a barrel. Firebase AI Logic setup and model selection live in `src/services/ai/config.ts`; route decisions, timing, operation prompts, parsing, redaction, and fallback behavior are separated into focused modules under `src/services/ai/`.
 
 ```ts
 import {
@@ -254,7 +254,7 @@ Other integration points:
 | Concern | File |
 |---|---|
 | App init, App Check + debug token, anonymous auth, IndexedDB-persisted Firestore | `src/config/firebase.ts` |
-| Capability detection (`LanguageModel.availability()` / `capabilities()`) | `src/services/hybridAI.ts` → `checkOnDeviceNanoStatus()` |
+| Capability detection (`LanguageModel.availability()` / `capabilities()`) | `src/services/ai/capabilityRouter.ts` → `checkOnDeviceNanoStatus()` |
 | Firestore CRUD + offline queue + localStorage fallback | `src/services/sessionStore.ts` |
 | Web Speech API, shared-tab capture + scripted streamer | `src/services/speechService.ts` |
 
@@ -292,7 +292,7 @@ pulsebrief/
 ├── vite.config.ts
 └── src/
     ├── main.tsx
-    ├── App.tsx                      # session state machine + inference orchestration
+    ├── App.tsx                      # layout and component composition
     ├── App.module.css
     ├── types/session.ts             # goals, nudges, telemetry, brief contracts
     ├── styles/
@@ -300,9 +300,24 @@ pulsebrief/
     │   └── global.css
     ├── config/firebase.ts
     ├── services/
-    │   ├── hybridAI.ts              # 4 hybrid operations + backup engine
+    │   ├── hybridAI.ts              # public AI API barrel
+    │   ├── ai/
+    │   │   ├── config.ts            # model names, thresholds, Firebase model factories
+    │   │   ├── capabilityRouter.ts  # Nano capability checks and adaptive routing
+    │   │   ├── telemetry.ts         # inference timing, telemetry, in-flight call guard
+    │   │   ├── modelRunner.ts       # timed Firebase model invocation and fallback dispatch
+    │   │   ├── piiRedactor.ts       # regex masking and local-only PII review
+    │   │   ├── prompts.ts           # model prompts for live and post-call operations
+    │   │   ├── jsonParser.ts        # safe parsing and model-output validation
+    │   │   ├── backupEngine.ts      # deterministic DEMO_ENGINE implementations
+    │   │   ├── operations.ts        # exported AI operations and composition
+    │   │   └── types.ts             # shared AI operation and routing types
     │   ├── speechService.ts         # mic/tab speech + simulated call streamer
     │   └── sessionStore.ts
+    ├── hooks/
+    │   ├── useAudioCapture.ts       # audio capture, speech lifecycle, seeded demo
+    │   ├── useLiveAnalysis.ts       # transcript analysis, goals, nudges, telemetry
+    │   └── usePostCallSynthesis.ts  # local redaction review, cloud or local save
     ├── data/demoScenario.ts         # logistics discovery + technical screen
     └── components/
         ├── TopBar/                  # engine pill, routing control, telemetry
@@ -312,6 +327,12 @@ pulsebrief/
         ├── PostCallBriefModal/      # 2-step progress + brief
         └── TelemetryReceipt/        # local vs cloud proof
 ```
+
+### Module map
+
+AI service modules are grouped under `src/services/ai/`: `config.ts` configures Firebase AI Logic models and thresholds; `capabilityRouter.ts` checks Nano and selects routes; `telemetry.ts` measures inference and maintains telemetry; `modelRunner.ts` runs model calls with timeout/fallback handling; `piiRedactor.ts` performs deterministic and on-device redaction; `prompts.ts` defines model prompts; `jsonParser.ts` validates model JSON; `backupEngine.ts` provides deterministic fallbacks; `operations.ts` composes and exports the AI operations; and `types.ts` defines shared AI types. `src/services/hybridAI.ts` re-exports the public API.
+
+The session hooks in `src/hooks/` are `useAudioCapture.ts` for capture and seeded demos, `useLiveAnalysis.ts` for transcript analysis and live telemetry, and `usePostCallSynthesis.ts` for the local review gate and cloud/local persistence flow.
 
 Styling is **CSS Modules only** — no Tailwind, no CSS-in-JS, no component library. Tokens live in `src/styles/variables.css`; light and dark themes are a single `data-theme` attribute flip.
 
