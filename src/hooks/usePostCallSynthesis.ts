@@ -38,6 +38,7 @@ interface UsePostCallSynthesisOptions {
   scenario: Scenario;
   setSavedCount: (count: number) => void;
   setError: (message: string | null) => void;
+  resetWorkspaceState: () => void;
 }
 
 export function usePostCallSynthesis({
@@ -57,6 +58,7 @@ export function usePostCallSynthesis({
   scenario,
   setSavedCount,
   setError,
+  resetWorkspaceState,
 }: UsePostCallSynthesisOptions) {
   const [modalOpen, setModalOpen] = useState(false);
   const [phase, setPhase] = useState<'ready' | 'redacting' | 'review' | 'cloud' | 'saving'>('ready');
@@ -65,6 +67,7 @@ export function usePostCallSynthesis({
   const [reviewTranscript, setReviewTranscript] = useState('');
   const [rawTranscript, setRawTranscript] = useState('');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('SAVING');
+  const [sessionCompleted, setSessionCompleted] = useState(false);
   const synthBusyRef = useRef(false);
 
   const createReviewContext = useCallback((transcript: string, count: number) => ({
@@ -90,6 +93,7 @@ export function usePostCallSynthesis({
     }
     setModalOpen(true);
     setPhase('redacting');
+    setSessionCompleted(false);
     setBrief(null);
     setRedactionCount(0);
     setSyncStatus('SAVING');
@@ -191,11 +195,12 @@ export function usePostCallSynthesis({
         syncStatus: 'SAVING',
       };
       setBrief(draft);
-      setPhase('ready');
       const persisted = await saveSession(draft, authUid);
       setSyncStatus(persisted);
       setBrief((previous) => previous ? { ...previous, syncStatus: persisted } : previous);
       setSavedCount((await listSessions(authUid)).length);
+      setPhase('ready');
+      setSessionCompleted(true);
     } catch (synthesisError) {
       console.error('[PulseBrief] Cloud synthesis failed', synthesisError);
       setError('Cloud synthesis failed. Your sanitized transcript is still available to review and retry.');
@@ -245,8 +250,9 @@ export function usePostCallSynthesis({
       const persisted = saveSessionLocally(draft, authUid);
       setBrief({ ...draft, syncStatus: persisted });
       setSyncStatus(persisted);
-      setPhase('ready');
       setSavedCount((await listSessions(authUid)).length);
+      setPhase('ready');
+      setSessionCompleted(true);
       pushActivity('DEMO_ENGINE', 'LOCAL_SAVE', 'Sanitized transcript and goal outcomes saved locally · no cloud AI call', 0);
     } catch (saveError) {
       console.error('[PulseBrief] Local-only save failed', saveError);
@@ -278,13 +284,29 @@ export function usePostCallSynthesis({
     setRedactionCount(0);
     setSyncStatus('SAVING');
     setPhase('ready');
+    setSessionCompleted(false);
   }, []);
+
+  const resetSessionState = useCallback(() => {
+    resetWorkspaceState();
+    resetPostCall();
+  }, [resetPostCall, resetWorkspaceState]);
+
+  const handleClose = useCallback(() => {
+    if (phase === 'cloud' || phase === 'saving') return;
+    if (sessionCompleted) {
+      resetSessionState();
+      return;
+    }
+    setModalOpen(false);
+  }, [phase, resetSessionState, sessionCompleted]);
 
   const openSavedBrief = useCallback((selectedBrief: PostCallBrief) => {
     setBrief(selectedBrief);
     setRedactionCount(selectedBrief.redactionCount);
     setSyncStatus(selectedBrief.syncStatus);
     setPhase('ready');
+    setSessionCompleted(false);
     setModalOpen(true);
   }, []);
 
@@ -306,6 +328,9 @@ export function usePostCallSynthesis({
     handleApproveAndSynthesize,
     handleSkipCloud,
     resetPostCall,
+    resetSessionState,
+    handleClose,
+    sessionCompleted,
     openSavedBrief,
   };
 }

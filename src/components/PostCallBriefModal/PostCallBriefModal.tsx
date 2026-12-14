@@ -15,6 +15,8 @@ interface PostCallBriefModalProps {
   onSanitizedTranscriptChange: (transcript: string) => void;
   onApproveAndSynthesize: () => void;
   onSkipCloud: () => void;
+  onStartFresh: () => void;
+  showStartFresh: boolean;
   onClose: () => void;
 }
 
@@ -53,6 +55,8 @@ export default function PostCallBriefModal({
   onSanitizedTranscriptChange,
   onApproveAndSynthesize,
   onSkipCloud,
+  onStartFresh,
+  showStartFresh,
   onClose,
 }: PostCallBriefModalProps) {
   const [showRaw, setShowRaw] = useState(false);
@@ -64,11 +68,11 @@ export default function PostCallBriefModal({
       return;
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && phase !== 'cloud' && phase !== 'saving') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, onClose, phase]);
 
   const crmJson = useMemo(() => (brief ? JSON.stringify(brief.crmFields, null, 2) : ''), [brief]);
 
@@ -136,7 +140,13 @@ export default function PostCallBriefModal({
               </p>
             )}
           </div>
-          <button type="button" className={styles.close} onClick={onClose} aria-label="Close brief">
+          <button
+            type="button"
+            className={styles.close}
+            onClick={onClose}
+            disabled={phase === 'cloud' || phase === 'saving'}
+            aria-label="Close brief"
+          >
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
               <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
@@ -417,8 +427,12 @@ export default function PostCallBriefModal({
                   </svg>
                   Download JSON
                 </button>
-                <button type="button" className={styles.primary} onClick={onClose}>
-                  Back to workspace
+                <button
+                  type="button"
+                  className={styles.primary}
+                  onClick={showStartFresh ? onStartFresh : onClose}
+                >
+                  {showStartFresh ? 'New Call / Start Fresh' : 'Back to workspace'}
                 </button>
               </div>
             </div>

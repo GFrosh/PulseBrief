@@ -102,10 +102,9 @@ export default function App() {
     setTelemetry,
   });
 
-  const resetSession = useCallback(() => {
+  const resetSessionState = useCallback(() => {
     stopCaptureRef.current();
     live.resetAnalysis();
-    resetPostCallRef.current();
     resetAdaptiveLatencyState();
     setNudges([]);
     setActivity([]);
@@ -122,6 +121,11 @@ export default function App() {
       return next;
     });
   }, [live.goalsRef, live.resetAnalysis]);
+
+  const resetSession = useCallback(() => {
+    resetSessionState();
+    resetPostCallRef.current();
+  }, [resetSessionState]);
 
   const audio = useAudioCapture({
     scenarioId,
@@ -161,6 +165,7 @@ export default function App() {
     scenario,
     setSavedCount,
     setError,
+    resetWorkspaceState: resetSessionState,
   });
   resetPostCallRef.current = postCall.resetPostCall;
   seedEndCallRef.current = () => { void postCall.handleEndCall(); };
@@ -246,7 +251,7 @@ export default function App() {
     handleSpeedChange, cycleSpeakerMode, micSupported, scriptedSeconds,
   } = audio;
   const {
-    modalOpen, setModalOpen, phase, brief, redactionCount, reviewTranscript, setReviewTranscript,
+    modalOpen, phase, brief, redactionCount, reviewTranscript, setReviewTranscript,
     rawTranscript, syncStatus,
     handleEndCall, handleApproveAndSynthesize, handleSkipCloud,
   } = postCall;
@@ -335,7 +340,7 @@ export default function App() {
     setNudges((previous) => previous.map((nudge) => (nudge.id === nudgeId ? { ...nudge, asked: true } : nudge)));
   }, []);
 
-  const handleBriefModalClose = useCallback(() => setModalOpen(false), []);
+  const handleBriefModalClose = postCall.handleClose;
   const handleAccountModalClose = useCallback(() => {
     setAccountModalOpen(false);
     void listSessions(authSession.uid).then((items) => setSavedCount(items.length));
@@ -495,6 +500,8 @@ export default function App() {
         onSanitizedTranscriptChange={setReviewTranscript}
         onApproveAndSynthesize={handleApproveAndSynthesize}
         onSkipCloud={handleSkipCloud}
+        onStartFresh={postCall.resetSessionState}
+        showStartFresh={postCall.sessionCompleted}
         onClose={handleBriefModalClose}
       />
 
